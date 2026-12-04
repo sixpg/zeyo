@@ -1,9 +1,9 @@
 name: Generate M3U Playlist
 
 on:
-  workflow_dispatch:
+  workflow_dispatch: # Allows manual trigger
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '0 */6 * * *' # Auto-run every 6 hours (optional)
 
 jobs:
   generate-m3u:
@@ -22,17 +22,19 @@ jobs:
 
       - name: Fetch JSON and Generate M3U
         env:
-          API_URL: ${{ secrets.API_URL }}
+          JSON_API_URL: ${{ secrets.JSON_API_URL }}
         run: |
           python3 << 'EOF'
           import json
           import urllib.request
           import os
+          import re
 
-          api_url = os.environ.get('API_URL')
+          api_url = os.environ.get('JSON_API_URL')
           if not api_url:
-              raise ValueError("API_URL environment variable is not set in Secrets")
+              raise ValueError("JSON_API_URL environment variable is not set in Secrets")
 
+          # Fetch JSON data
           req = urllib.request.Request(api_url, headers={'User-Agent': 'Mozilla/5.0'})
           try:
               with urllib.request.urlopen(req) as response:
@@ -41,7 +43,10 @@ jobs:
               print(f"Failed to fetch JSON from API: {e}")
               raise e
 
-          m3u_content = ["#EXTM3U", ""]
+          m3u_content = ["#EXTM3U"]
+          
+          # Define the standard User-Agent
+          user_agent = "PlayTV/7.1.5 (Linux;Android 8.1.0) ExoPlayerLib/2.11.7"
 
           for channel in data:
               channel_id = str(channel.get("id", ""))
@@ -50,60 +55,58 @@ jobs:
               category = channel.get("category", "General")
               url = channel.get("url", "")
               cookie = channel.get("cookie", "")
-              all_keys = channel.get("all_keys", "")
+              all_keys_str = channel.get("all_keys", "")
 
-              # EXTINF line (with logo if available)
-              if logo:
-                  extinf = f'#EXTINF:-1 tvg-id="{channel_id}" tvg-name="{name}" tvg-logo="{logo}" group-title="{category}",{name}'
-              else:
-                  extinf = f'#EXTINF:-1 tvg-id="{channel_id}" tvg-name="{name}" group-title="{category}",{name}'
+              if not url:
+                  continue
+
+              # 1. Build EXTINF line
+              # Note: Added a space after comma as per your example ", Zee TV HD"
+              extinf = f'#EXTINF:-1 tvg-id="{channel_id}" tvg-name="{name}" tvg-logo="{logo}" group-title="{category}", {name}'
               m3u_content.append(extinf)
-
-              # KODIPROP lines (exact format you requested)
+              
+              # 2. Build KODIPROP lines
               m3u_content.append("#KODIPROP:inputstream.adaptive.manifest_type=mpd")
-              m3u_content.append("#KODIPROP:inputstream.adaptive.license_type=org.w3.clearkey")
+              m3u_content.append("#KODIPROP:inputstream.adaptive.license_type=clearkey")
+              
+              # Handle Keys Format
+              if all_keys_str:
+                  # Clean up any potential whitespace in the keys string just in case
+                  clean_keys = all_keys_str.strip()
+                  m3u_content.append(f"#KODIPROP:inputstream.adaptive.license_key={clean_keys}")
+              
+              # 3. Add User Agent
+              m3u_content.append(f"#EXTVLCOPT:http-user-agent={user_agent}")
 
-              # Convert all_keys → JSON object {"kid1":"key1","kid2":"key2",...}
-              if all_keys:
-                  key_pairs = {}
-                  for pair in all_keys.split(","):
-                      pair = pair.strip()
-                      if ":" in pair:
-                          kid, key = pair.split(":", 1)
-                          kid = kid.strip()
-                          key = key.strip()
-                          if kid and key:
-                              key_pairs[kid] = key
-
-                  if key_pairs:
-                      license_key_json = json.dumps(key_pairs, separators=(',', ':'))
-                      m3u_content.append(f"#KODIPROP:inputstream.adaptive.license_key={license_key_json}")
-
-              # EXTVLCOPT headers (exactly as you specified)
-              m3u_content.append("#EXTVLCOPT:http-user-agent=Droovy")
-              m3u_content.append("#EXTVLCOPT:http-referrer=https://www.jiotv.com/")
-              m3u_content.append("#EXTVLCOPT:http-origin=https://www.jiotv.com")
-
-              # Final URL + cookie
+              # 4. Handle Cookie / URL
               if cookie:
-                  separator = "&" if "?" in url else "?"
-                  final_url = f"{url}{separator}{cookie}"
+                  # Format: #EXTHTTP:{"cookie":"VALUE"}
+                  # We need to escape double quotes inside the JSON value if necessary, 
+                  # but usually cookies don't have unescaped quotes.
+                  ext_http = f'#EXTHTTP:{{"cookie":"{cookie}"}}'
+                  m3u_content.append(ext_http)
+                  
+                  # The URL remains clean (without ?cookie=...) because the cookie is passed via EXTHTTP
+                  final_url = url
               else:
                   final_url = url
-
+                  
               m3u_content.append(final_url)
-              m3u_content.append("")  # blank line between channels
+              m3u_content.append("") # Empty line separator
 
-          with open("jtv.m3u", "w", encoding="utf-8") as f:
+          # Write to file
+          with open("playlist.m3u", "w", encoding="utf-8") as f:
               f.write("\n".join(m3u_content).strip() + "\n")
-
-          print("✅ Successfully generated jtv.m3u")
+          
+          print("✅ Successfully generated playlist.m3u")
           EOF
 
       - name: Commit and push generated M3U
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add jtv.m3u
-          git commit -m "chore: auto-update jtv.m3u [skip ci]" || echo "No changes to commit"
+          git add playlist.m3u
+          
+          # Commit only if there are changes
+          git commit -m "chore: auto-update playlist.m3u [skip ci]" || echo "No changes to commit"
           git push
