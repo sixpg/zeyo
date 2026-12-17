@@ -1,0 +1,196 @@
+
+name: Update Combined M3U Playlist
+
+on:
+  schedule:
+    - cron: '1 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-playlist:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download playlists
+        env:
+          PLAYLIST_URL_1: ${{ secrets.PLAYLIST_URL_1 }}
+          PLAYLIST_URL_2: ${{ secrets.PLAYLIST_URL_2 }}
+          PLAYLIST_URL_3: ${{ secrets.PLAYLIST_URL_3 }}
+        run: |
+          set -e
+
+          for i in 1 2 3; do
+            VAR="PLAYLIST_URL_$i"
+            URL="${!VAR}"
+
+            if [ -z "$URL" ]; then
+              echo "ERROR: $VAR secret is empty or missing."
+              exit 1
+            fi
+
+            echo "Downloading Playlist $i..."
+
+            curl -fsSL --retry 3 --retry-delay 3 \
+              "$URL" -o "p${i}.m3u"
+
+            if [ ! -s "p${i}.m3u" ]; then
+              echo "ERROR: Playlist $i is empty."
+              exit 1
+            fi
+
+            echo "Downloaded p${i}.m3u"
+          done
+
+      - name: Clean metadata in all playlists
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          playlists = [
+              Path("p1.m3u"),
+              Path("p2.m3u"),
+              Path("p3.m3u")
+          ]
+
+          for path in playlists:
+              if not path.exists():
+                  continue
+
+              lines = path.read_text(
+                  encoding="utf-8",
+                  errors="replace"
+              ).splitlines()
+
+              cleaned = []
+              changes = 0
+
+              for line in lines:
+                  # Only modify metadata/comment lines.
+                  # Stream URL lines remain completely untouched.
+                  if line.startswith("#"):
+                      original = line
+
+                      # Empty JioHotstar group-title when it has STREAMX.
+                      line = re.sub(
+                          r'group-title="JioHotstar\s*\|\s*STREAMX"',
+                          'group-title=""',
+                          line,
+                          flags=re.IGNORECASE
+                      )
+
+                      # Remove STREAMX suffixes from metadata fields.
+                      line = re.sub(
+                          r'\s*\|\s*STREAMX(?=["\s,]|$)',
+                          '',
+                          line,
+                          flags=re.IGNORECASE
+                      )
+
+                      if line != original:
+                          changes += 1
+
+                  cleaned.append(line)
+
+              path.write_text(
+                  "\n".join(cleaned) + "\n",
+                  encoding="utf-8"
+              )
+
+              print(f"{path.name}: cleaned {changes} metadata lines")
+          PY
+
+      - name: Merge all playlists
+        run: |
+          set -e
+
+          # Keep Playlist 1 as the base.
+          cp p1.m3u playlist.m3u
+
+          # Append Playlist 2 and Playlist 3 without duplicate headers.
+          for file in p2.m3u p3.m3u; do
+            grep -v '^#EXTM3U' "$file" >> playlist.m3u || true
+          done
+
+          echo "Combined playlist generated."
+
+          CHANNELS=$(grep -c '^#EXTINF' playlist.m3u || true)
+          echo "Total channels: $CHANNELS"
+
+      - name: Extract JioTV cookie
+        run: |
+          set -e
+
+          JIOTVMBLIVE_LINE=$(grep -m 1 "jiotvmblive" playlist.m3u || true)
+
+          EXTRACTED_COOKIE=""
+
+          if [ -n "$JIOTVMBLIVE_LINE" ]; then
+            EXTRACTED_COOKIE=$(echo "$JIOTVMBLIVE_LINE" \
+              | grep -oE 'cookie=[^[:space:]"]*' \
+              | head -n 1 \
+              | cut -d'=' -f2- || true)
+
+            if [ -z "$EXTRACTED_COOKIE" ]; then
+              EXTRACTED_COOKIE=$(grep -A 5 "jiotvmblive" playlist.m3u \
+                | grep -oE '__hdnea__=[^[:space:]"]*' \
+                | head -n 1 \
+                | cut -d'=' -f2- || true)
+            fi
+          fi
+
+          if [ -z "$EXTRACTED_COOKIE" ]; then
+            EXTRACTED_COOKIE="__hdnea__=not_found"
+            echo "WARNING: JioTV cookie not found."
+          else
+            echo "JioTV cookie extracted."
+          fi
+
+          CURRENT_TIME=$(date -u +'%H:%M %d-%m-%Y')
+
+          export EXTRACTED_COOKIE CURRENT_TIME
+
+          python3 - <<'PY'
+          import json
+          import os
+
+          data = [
+              {
+                  "last_updated": os.environ["CURRENT_TIME"]
+              },
+              {
+                  "cookie": os.environ["EXTRACTED_COOKIE"]
+              }
+          ]
+
+          with open("mbcookies.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=2)
+
+          print("mbcookies.json generated.")
+          PY
+
+      - name: Commit and push updated files
+        run: |
+          set -e
+
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout --orphan temp-branch-2
+
+          git add -A
+
+          git commit -m "Auto-update combined playlist and cookies [$(date -u +'%Y-%m-%d %H:%M:%S UTC')]"
+
+          git branch -D main || true
+          git branch -m main
+
+          git push -f origin main
