@@ -1,0 +1,111 @@
+
+name: Auto Update MBCookies
+
+on:
+  schedule:
+    - cron: '1 */1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-data:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download Playlist and Generate MBCookies
+        env:
+          PLAYLIST_URL: ${{ secrets.PLAYLIST_URL }}
+        run: |
+          set -e
+
+          if [ -z "$PLAYLIST_URL" ]; then
+            echo "ERROR: PLAYLIST_URL secret is missing."
+            exit 1
+          fi
+
+          # Download playlist temporarily
+          curl -fsSL --retry 3 --retry-delay 3 \
+            "$PLAYLIST_URL" -o playlist_temp.m3u
+
+          if [ ! -s playlist_temp.m3u ]; then
+            echo "ERROR: Downloaded playlist is empty."
+            exit 1
+          fi
+
+          # Find JioTV live stream entry
+          JIOTVMBLIVE_LINE=$(grep -m 1 "jiotvmblive" playlist_temp.m3u || true)
+
+          EXTRACTED_COOKIE=""
+
+          if [ -n "$JIOTVMBLIVE_LINE" ]; then
+            EXTRACTED_COOKIE=$(echo "$JIOTVMBLIVE_LINE" \
+              | grep -oE 'cookie=[^[:space:]"]*' \
+              | head -n 1 \
+              | cut -d'=' -f2- || true)
+          fi
+
+          # Fallback cookie extraction
+          if [ -z "$EXTRACTED_COOKIE" ]; then
+            EXTRACTED_COOKIE=$(grep -A 5 "jiotvmblive" playlist_temp.m3u \
+              | grep -oE '__hdnea__=[^[:space:]"]*' \
+              | head -n 1 || true)
+          fi
+
+          if [ -z "$EXTRACTED_COOKIE" ]; then
+            EXTRACTED_COOKIE="__hdnea__=not_found"
+            echo "WARNING: Cookie not found."
+          else
+            echo "Cookie extracted successfully."
+          fi
+
+          CURRENT_TIME=$(date -u +'%H:%M %d-%m-%Y')
+
+          export EXTRACTED_COOKIE CURRENT_TIME
+
+          # Generate mbcookies.json
+          python3 - <<'PY'
+          import json
+          import os
+
+          data = [
+              {
+                  "last_updated": os.environ["CURRENT_TIME"]
+              },
+              {
+                  "cookie": os.environ["EXTRACTED_COOKIE"]
+              }
+          ]
+
+          with open("mbcookies.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=2)
+
+          print("mbcookies.json generated successfully!")
+          PY
+
+          # Remove temporary downloaded playlist
+          rm -f playlist_temp.m3u
+
+      - name: Commit and Push MBCookies
+        run: |
+          set -e
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add mbcookies.json
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          git commit -m "Update MBCookies [$(date -u +'%Y-%m-%d %H:%M:%S UTC')]"
+
+          git push origin HEAD:main
