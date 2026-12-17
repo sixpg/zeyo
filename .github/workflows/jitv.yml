@@ -1,4 +1,3 @@
-
 name: Update Combined M3U Playlist
 
 on:
@@ -17,9 +16,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          ref: main
 
-      - name: Download playlists
+      - name: Download source playlists
         env:
           PLAYLIST_URL_1: ${{ secrets.PLAYLIST_URL_1 }}
           PLAYLIST_URL_2: ${{ secrets.PLAYLIST_URL_2 }}
@@ -27,128 +26,157 @@ jobs:
         run: |
           set -e
 
+          mkdir -p temp_playlists
+
           for i in 1 2 3; do
             VAR="PLAYLIST_URL_$i"
             URL="${!VAR}"
 
             if [ -z "$URL" ]; then
-              echo "ERROR: $VAR secret is empty or missing."
+              echo "ERROR: $VAR is missing."
               exit 1
             fi
 
-            echo "Downloading Playlist $i..."
+            echo "Downloading source $i..."
 
             curl -fsSL --retry 3 --retry-delay 3 \
-              "$URL" -o "p${i}.m3u"
+              "$URL" -o "temp_playlists/p${i}.m3u"
 
-            if [ ! -s "p${i}.m3u" ]; then
-              echo "ERROR: Playlist $i is empty."
+            if [ ! -s "temp_playlists/p${i}.m3u" ]; then
+              echo "ERROR: Source $i is empty."
               exit 1
             fi
-
-            echo "Downloaded p${i}.m3u"
           done
 
-      - name: Clean metadata in all playlists
+          echo "All source playlists downloaded."
+
+      - name: Clean categories and generate combined playlist
         run: |
           python3 - <<'PY'
           from pathlib import Path
           import re
 
-          playlists = [
-              Path("p1.m3u"),
-              Path("p2.m3u"),
-              Path("p3.m3u")
+          sources = [
+              Path("temp_playlists/p1.m3u"),
+              Path("temp_playlists/p2.m3u"),
+              Path("temp_playlists/p3.m3u")
           ]
 
-          for path in playlists:
-              if not path.exists():
-                  continue
+          # Canonical platform category names.
+          platforms = [
+              ("JioHotstar", r"Jio\s*Hotstar"),
+              ("SonyLIV", r"Sony\s*LIV"),
+              ("SunNXT", r"Sun\s*NXT"),
+              ("VZY", r"\bVZY\b")
+          ]
 
-              lines = path.read_text(
+          combined = ["#EXTM3U"]
+
+          total_channels = 0
+          total_changes = 0
+
+          for source in sources:
+              print(f"Processing {source.name}...")
+
+              lines = source.read_text(
                   encoding="utf-8",
                   errors="replace"
               ).splitlines()
 
-              cleaned = []
-              changes = 0
-
               for line in lines:
-                  # Only modify metadata/comment lines.
-                  # Stream URL lines remain completely untouched.
+
+                  # Skip individual playlist headers.
+                  if line.strip().upper() == "#EXTM3U":
+                      continue
+
+                  # Only metadata lines are modified.
+                  # Actual stream URL lines remain untouched.
                   if line.startswith("#"):
                       original = line
 
-                      # Empty JioHotstar group-title when it has STREAMX.
+                      # Remove STREAMX suffixes from metadata.
                       line = re.sub(
-                          r'group-title="JioHotstar\s*\|\s*STREAMX"',
-                          'group-title=""',
+                          r"\s*\|\s*STREAMX\b",
+                          "",
                           line,
                           flags=re.IGNORECASE
                       )
 
-                      # Remove STREAMX suffixes from metadata fields.
-                      line = re.sub(
-                          r'\s*\|\s*STREAMX(?=["\s,]|$)',
-                          '',
+                      # Normalize platform group titles.
+                      match = re.search(
+                          r'group-title="([^"]*)"',
                           line,
                           flags=re.IGNORECASE
                       )
+
+                      if match:
+                          group_title = match.group(1)
+
+                          for category, pattern in platforms:
+                              if re.search(
+                                  pattern,
+                                  group_title,
+                                  flags=re.IGNORECASE
+                              ):
+                                  line = (
+                                      line[:match.start(1)]
+                                      + category
+                                      + line[match.end(1):]
+                                  )
+                                  break
 
                       if line != original:
-                          changes += 1
+                          total_changes += 1
 
-                  cleaned.append(line)
+                      if line.startswith("#EXTINF"):
+                          total_channels += 1
 
-              path.write_text(
-                  "\n".join(cleaned) + "\n",
-                  encoding="utf-8"
-              )
+                  combined.append(line)
 
-              print(f"{path.name}: cleaned {changes} metadata lines")
+          output = Path("playlist.m3u")
+
+          output.write_text(
+              "\n".join(combined) + "\n",
+              encoding="utf-8"
+          )
+
+          print("--------------------------------")
+          print("COMBINED PLAYLIST GENERATED")
+          print(f"Total channels: {total_channels}")
+          print(f"Metadata lines cleaned: {total_changes}")
+          print(f"Output: {output.name}")
+          print("--------------------------------")
           PY
 
-      - name: Merge all playlists
-        run: |
-          set -e
-
-          # Keep Playlist 1 as the base.
-          cp p1.m3u playlist.m3u
-
-          # Append Playlist 2 and Playlist 3 without duplicate headers.
-          for file in p2.m3u p3.m3u; do
-            grep -v '^#EXTM3U' "$file" >> playlist.m3u || true
-          done
-
-          echo "Combined playlist generated."
-
-          CHANNELS=$(grep -c '^#EXTINF' playlist.m3u || true)
-          echo "Total channels: $CHANNELS"
+          if [ ! -s playlist.m3u ]; then
+            echo "ERROR: Combined playlist was not generated."
+            exit 1
+          fi
 
       - name: Extract JioTV cookie
         run: |
           set -e
 
-          JIOTVMBLIVE_LINE=$(grep -m 1 "jiotvmblive" playlist.m3u || true)
+          JIOTV_LINE=$(grep -m 1 "jiotvmblive" playlist.m3u || true)
 
           EXTRACTED_COOKIE=""
 
-          if [ -n "$JIOTVMBLIVE_LINE" ]; then
-            EXTRACTED_COOKIE=$(echo "$JIOTVMBLIVE_LINE" \
-              | grep -oE 'cookie=[^[:space:]"]*' \
+          if [ -n "$JIOTV_LINE" ]; then
+            EXTRACTED_COOKIE=$(printf '%s' "$JIOTV_LINE" \
+              | grep -oE 'cookie=[^&[:space:]"]*' \
               | head -n 1 \
               | cut -d'=' -f2- || true)
 
             if [ -z "$EXTRACTED_COOKIE" ]; then
-              EXTRACTED_COOKIE=$(grep -A 5 "jiotvmblive" playlist.m3u \
-                | grep -oE '__hdnea__=[^[:space:]"]*' \
+              EXTRACTED_COOKIE=$(printf '%s' "$JIOTV_LINE" \
+                | grep -oE '__hdnea__=[^&[:space:]"]*' \
                 | head -n 1 \
                 | cut -d'=' -f2- || true)
             fi
           fi
 
           if [ -z "$EXTRACTED_COOKIE" ]; then
-            EXTRACTED_COOKIE="__hdnea__=not_found"
+            EXTRACTED_COOKIE="not_found"
             echo "WARNING: JioTV cookie not found."
           else
             echo "JioTV cookie extracted."
@@ -177,20 +205,28 @@ jobs:
           print("mbcookies.json generated.")
           PY
 
-      - name: Commit and push updated files
+      - name: Remove temporary source playlists
+        run: |
+          rm -rf temp_playlists
+          echo "Temporary source playlists deleted."
+
+      - name: Commit and push combined playlist
         run: |
           set -e
 
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git checkout --orphan temp-branch-2
+          # Only these two output files are committed.
+          git add playlist.m3u mbcookies.json
 
-          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
 
-          git commit -m "Auto-update combined playlist and cookies [$(date -u +'%Y-%m-%d %H:%M:%S UTC')]"
+          git commit -m "Update combined playlist and cookies"
 
-          git branch -D main || true
-          git branch -m main
+          git push origin HEAD:main
 
-          git push -f origin main
+          echo "Combined playlist successfully pushed."
