@@ -1,4 +1,3 @@
-
 name: Auto Update MBCookies
 
 on:
@@ -30,7 +29,8 @@ jobs:
             exit 1
           fi
 
-          # Download playlist temporarily
+          echo "Downloading playlist..."
+
           curl -fsSL --retry 3 --retry-delay 3 \
             "$PLAYLIST_URL" -o playlist_temp.m3u
 
@@ -39,57 +39,86 @@ jobs:
             exit 1
           fi
 
-          # Find JioTV live stream entry
-          JIOTVMBLIVE_LINE=$(grep -m 1 "jiotvmblive" playlist_temp.m3u || true)
+          echo "Playlist downloaded successfully."
 
-          EXTRACTED_COOKIE=""
-
-          if [ -n "$JIOTVMBLIVE_LINE" ]; then
-            EXTRACTED_COOKIE=$(echo "$JIOTVMBLIVE_LINE" \
-              | grep -oE 'cookie=[^[:space:]"]*' \
-              | head -n 1 \
-              | cut -d'=' -f2- || true)
-          fi
-
-          # Fallback cookie extraction
-          if [ -z "$EXTRACTED_COOKIE" ]; then
-            EXTRACTED_COOKIE=$(grep -A 5 "jiotvmblive" playlist_temp.m3u \
-              | grep -oE '__hdnea__=[^[:space:]"]*' \
-              | head -n 1 || true)
-          fi
-
-          if [ -z "$EXTRACTED_COOKIE" ]; then
-            EXTRACTED_COOKIE="__hdnea__=not_found"
-            echo "WARNING: Cookie not found."
-          else
-            echo "Cookie extracted successfully."
-          fi
-
-          CURRENT_TIME=$(date -u +'%H:%M %d-%m-%Y')
-
-          export EXTRACTED_COOKIE CURRENT_TIME
-
-          # Generate mbcookies.json
+          # Generate cookie JSON by scanning the entire playlist.
           python3 - <<'PY'
+          import re
           import json
           import os
+          import sys
+          from pathlib import Path
+          from datetime import datetime, timezone
+
+          path = Path("playlist_temp.m3u")
+          content = path.read_text(
+              encoding="utf-8",
+              errors="replace"
+          )
+
+          print(f"Playlist size: {len(content)} characters")
+          print(f"JioTV marker occurrences: {len(re.findall('jiotvmblive', content, re.I))}")
+          print(f"HDNEA marker occurrences: {len(re.findall('__hdnea__|hdnea', content, re.I))}")
+          print(f"Cookie parameter occurrences: {len(re.findall(r'cookie\\s*=', content, re.I))}")
+
+          cookie = None
+          cookie_type = None
+
+          # Search the entire file for the HDNEA token.
+          hdnea = re.search(
+              r'(__hdnea__)\s*=\s*["\']?([^&\s"\'<>;,]+)',
+              content,
+              re.IGNORECASE
+          )
+
+          if hdnea:
+              cookie = "__hdnea__=" + hdnea.group(2)
+              cookie_type = "HDNEA"
+
+          # Fallback: search for a cookie= parameter anywhere.
+          if not cookie:
+              match = re.search(
+                  r'(?<![A-Za-z0-9_-])cookie\s*=\s*["\']?([^&\s"\'<>;,]+)',
+                  content,
+                  re.IGNORECASE
+              )
+
+              if match:
+                  value = match.group(1)
+
+                  if value.lower().startswith("__hdnea__="):
+                      cookie = value
+                  else:
+                      cookie = value
+
+                  cookie_type = "cookie parameter"
+
+          if not cookie:
+              print("ERROR: No supported cookie parameter found.")
+              print("The downloaded playlist may not contain the cookie.")
+              sys.exit(1)
+
+          current_time = datetime.now(timezone.utc).strftime(
+              "%H:%M %d-%m-%Y"
+          )
 
           data = [
               {
-                  "last_updated": os.environ["CURRENT_TIME"]
+                  "last_updated": current_time
               },
               {
-                  "cookie": os.environ["EXTRACTED_COOKIE"]
+                  "cookie": cookie
               }
           ]
 
           with open("mbcookies.json", "w", encoding="utf-8") as f:
               json.dump(data, f, indent=2)
 
-          print("mbcookies.json generated successfully!")
+          print(f"Cookie detected: {cookie_type}")
+          print("mbcookies.json generated successfully.")
+          # Never print the actual cookie value.
           PY
 
-          # Remove temporary downloaded playlist
           rm -f playlist_temp.m3u
 
       - name: Commit and Push MBCookies
