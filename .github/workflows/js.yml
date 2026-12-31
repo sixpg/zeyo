@@ -25,22 +25,22 @@ jobs:
 
       - name: Fetch API and normalize channels
         env:
-          API_URL: ${{ secrets.API_URL }}
-          API_REFERER: ${{ secrets.API_REFERER }}
-          API_ORIGIN: ${{ secrets.API_ORIGIN }}
+          JSON_URL: ${{ secrets.JSON_URL }}
+          JSON_REFERER: ${{ secrets.JSON_REFERER }}
+          JSON_ORIGIN: ${{ secrets.JSON_ORIGIN }}
         run: |
           python - <<'PY'
           import os
           import json
           import urllib.request
 
-          url = os.environ["API_URL"]
+          url = os.environ["JSON_URL"]
 
           request = urllib.request.Request(
               url,
               headers={
-                  "Referer": os.environ["API_REFERER"],
-                  "Origin": os.environ["API_ORIGIN"],
+                  "Referer": os.environ["JSON_REFERER"],
+                  "Origin": os.environ["JSON_ORIGIN"],
                   "Accept": "application/json",
                   "User-Agent": "Mozilla/5.0"
               },
