@@ -1,133 +1,142 @@
-name: Fetch and Normalize Channels
+
+name: Update Channel JSON
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - ".github/workflows/normalize.yml"
+  schedule:
+    - cron: "*/30 * * * *"
 
 permissions:
   contents: write
 
 jobs:
-  normalize:
+  update:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Fetch API and normalize channels
+      - name: Fetch API and generate JSON
         env:
           JSON_URL: ${{ secrets.JSON_URL }}
-          JSON_REFERER: ${{ secrets.JSON_REFERER }}
-          JSON_ORIGIN: ${{ secrets.JSON_ORIGIN }}
           API_COOKIE: ${{ secrets.API_COOKIE }}
-
         run: |
           python - <<'PY'
-          import os
           import json
           import urllib.request
+          import os
+          import sys
 
-          url = os.environ["JSON_URL"]
+          api_url = os.environ.get("JSON_URL", "").strip()
+
+          if not api_url:
+              sys.exit("Missing JSON_URL GitHub Secret")
 
           headers = {
-              "Accept": "application/x-tss-framed, application/x-ndjson, application/json",
-              "Origin": os.environ["JSON_ORIGIN"],
-              "Referer": os.environ["JSON_REFERER"],
-              "Cookie": os.environ["API_COOKIE"],
-              "X-TSR-ServerFn": "true",
-              "Cache-Control": "no-cache",
-              "Pragma": "no-cache",
-              "User-Agent": "Mozilla/5.0"
+              "accept": "application/x-tss-framed, application/x-ndjson, application/json",
+              "origin": "https://premiumplugx.app",
+              "referer": "https://premiumplugx.app/",
+              "x-tsr-serverfn": "true",
+              "user-agent": "Mozilla/5.0"
           }
 
+          cookie = os.environ.get("API_COOKIE", "").strip()
+          if cookie:
+              headers["cookie"] = cookie
+
           request = urllib.request.Request(
-              url,
+              api_url,
               data=b"",
               headers=headers,
               method="POST"
           )
 
-          print("Sending POST request...")
-
           with urllib.request.urlopen(request, timeout=60) as response:
-              raw = response.read()
-              content_type = response.headers.get("Content-Type", "")
-              print("HTTP status:", response.status)
-              print("Content-Type:", content_type)
+              data = json.loads(response.read().decode("utf-8"))
 
-          try:
-              source = json.loads(raw.decode("utf-8"))
-          except Exception:
-              raise RuntimeError(
-                  "API response is not plain JSON. "
-                  "Check the response format and Content-Type."
-              )
+          def decode(node):
+              if isinstance(node, list):
+                  return [decode(x) for x in node]
 
-          def decode(x):
-              if not isinstance(x, dict):
-                  return x
+              if not isinstance(node, dict):
+                  return node
 
-              t = x.get("t")
-
-              if t == 10:
+              if node.get("t") == 10:
+                  p = node.get("p", {})
                   return {
                       k: decode(v)
-                      for k, v in zip(x["p"]["k"], x["p"]["v"])
+                      for k, v in zip(p.get("k", []), p.get("v", []))
                   }
 
-              if t == 9:
-                  return [decode(v) for v in x["a"]]
+              if node.get("t") == 9:
+                  return [decode(x) for x in node.get("a", [])]
 
-              if t == 1:
-                  return x.get("s", "")
-
-              if t == 0:
-                  return x.get("s", 0)
-
-              if t == 2:
-                  return x.get("s") == 2
+              if "s" in node:
+                  return node["s"]
 
               return {
                   k: decode(v)
-                  for k, v in x.items()
+                  for k, v in node.items()
+                  if k not in ("i", "o")
               }
 
-          decoded = decode(source)
+          decoded = decode(data)
+          channels = []
 
-          channels = decoded.get("result", {}).get("channels", [])
+          def collect(obj):
+              if isinstance(obj, dict):
+                  required = {
+                      "id", "name", "group", "logo",
+                      "user_agent", "type", "mpd_url"
+                  }
+
+                  if required.issubset(obj):
+                      channels.append(obj)
+                      return
+
+                  for value in obj.values():
+                      collect(value)
+
+              elif isinstance(obj, list):
+                  for value in obj:
+                      collect(value)
+
+          collect(decoded)
 
           if not channels:
-              raise RuntimeError("No channels found in API response.")
+              sys.exit("No channel records found")
 
           output = []
 
-          for ch in channels:
+          for c in channels:
               output.append({
-                  "type": ch.get("type", ""),
-                  "id": ch.get("id", ""),
-                  "name": ch.get("name", ""),
-                  "group": ch.get("group", ""),
-                  "logo": ch.get("logo", "")
+                  "type": str(c.get("type", "")),
+                  "id": str(c.get("id", "")),
+                  "name": str(c.get("name", "")),
+                  "group": str(c.get("group", "")),
+                  "language": str(c.get("language", "")),
+                  "logo": str(c.get("logo", "")),
+                  "user_agent": str(c.get("user_agent", "")),
+                  "mpd_url": str(c.get("mpd_url", "")),
+                  "license_url": "",
+                  "headers": {},
+                  "expires_in": str(c.get("cookie_exp", ""))
               })
 
           with open("channels.json", "w", encoding="utf-8") as f:
-              json.dump(output, f, indent=2, ensure_ascii=False)
+              json.dump(output, f, indent=4, ensure_ascii=False)
 
-          print(f"Successfully processed {len(output)} channels.")
+          print(f"Generated {len(output)} channels")
           PY
 
-      - name: Commit updated JSON
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add channels.json
-          git diff --cached --quiet || git commit -m "Update channels"
-          git push
+      - name: Validate JSON
+        run: python -m json.tool channels.json > /dev/null
+
+      - name: Publish JSON
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: gh-pages
+          publish_dir: .
+          keep_files: false
