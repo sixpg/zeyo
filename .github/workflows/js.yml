@@ -17,21 +17,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Fetch API and generate JSON
+      - name: Fetch and decode API response
         env:
           JSON_URL: ${{ secrets.JSON_URL }}
           API_COOKIE: ${{ secrets.API_COOKIE }}
         run: |
           python - <<'PY'
           import json
-          import urllib.request
           import os
           import sys
+          import urllib.request
 
-          api_url = os.environ.get("JSON_URL", "").strip()
+          API_URL = os.environ.get("JSON_URL", "").strip()
 
-          if not api_url:
-              sys.exit("Missing JSON_URL GitHub Secret")
+          if not API_URL:
+              sys.exit("ERROR: JSON_URL secret is missing.")
 
           headers = {
               "accept": "application/x-tss-framed, application/x-ndjson, application/json",
@@ -42,96 +42,187 @@ jobs:
           }
 
           cookie = os.environ.get("API_COOKIE", "").strip()
+
           if cookie:
               headers["cookie"] = cookie
 
           request = urllib.request.Request(
-              api_url,
+              API_URL,
               data=b"",
               headers=headers,
               method="POST"
           )
 
-          with urllib.request.urlopen(request, timeout=60) as response:
-              data = json.loads(response.read().decode("utf-8"))
+          print("Fetching API response...")
+
+          with urllib.request.urlopen(request, timeout=90) as response:
+              raw = response.read()
+
+          try:
+              data = json.loads(raw.decode("utf-8"))
+          except Exception as error:
+              sys.exit(f"Invalid API JSON response: {error}")
+
+          print("API response received.")
+
+          # Decode compact TSS data.
 
           def decode(node):
               if isinstance(node, list):
-                  return [decode(x) for x in node]
+                  return [decode(item) for item in node]
 
               if not isinstance(node, dict):
                   return node
 
-              if node.get("t") == 10:
-                  p = node.get("p", {})
+              node_type = node.get("t")
+
+              if node_type == 10:
+                  properties = node.get("p", {})
+                  keys = properties.get("k", [])
+                  values = properties.get("v", [])
+
                   return {
-                      k: decode(v)
-                      for k, v in zip(p.get("k", []), p.get("v", []))
+                      key: decode(value)
+                      for key, value in zip(keys, values)
                   }
 
-              if node.get("t") == 9:
-                  return [decode(x) for x in node.get("a", [])]
+              if node_type == 9:
+                  return [
+                      decode(item)
+                      for item in node.get("a", [])
+                  ]
 
               if "s" in node:
                   return node["s"]
 
               return {
-                  k: decode(v)
-                  for k, v in node.items()
-                  if k not in ("i", "o")
+                  key: decode(value)
+                  for key, value in node.items()
+                  if key not in ("i", "o")
               }
 
           decoded = decode(data)
+
+          # Find every channel record.
+
           channels = []
 
-          def collect(obj):
-              if isinstance(obj, dict):
-                  required = {
-                      "id", "name", "group", "logo",
-                      "user_agent", "type", "mpd_url"
-                  }
+          required_fields = {
+              "id",
+              "name",
+              "group",
+              "logo",
+              "user_agent",
+              "type",
+              "mpd_url"
+          }
 
-                  if required.issubset(obj):
-                      channels.append(obj)
+          def collect(node):
+              if isinstance(node, dict):
+
+                  if required_fields.issubset(node.keys()):
+                      channels.append(node)
                       return
 
-                  for value in obj.values():
+                  for value in node.values():
                       collect(value)
 
-              elif isinstance(obj, list):
-                  for value in obj:
-                      collect(value)
+              elif isinstance(node, list):
+                  for item in node:
+                      collect(item)
 
           collect(decoded)
 
           if not channels:
-              sys.exit("No channel records found")
+              print("No complete channel records found.")
+              print("Decoded response type:", type(decoded).__name__)
+              sys.exit(1)
+
+          # Remove duplicate records.
+
+          unique = {}
+          for channel in channels:
+              key = str(channel.get("id", ""))
+              if key:
+                  unique[key] = channel
+
+          channels = list(unique.values())
+
+          # Generate requested JSON structure.
 
           output = []
 
-          for c in channels:
+          for channel in channels:
               output.append({
-                  "type": str(c.get("type", "")),
-                  "id": str(c.get("id", "")),
-                  "name": str(c.get("name", "")),
-                  "group": str(c.get("group", "")),
-                  "language": str(c.get("language", "")),
-                  "logo": str(c.get("logo", "")),
-                  "user_agent": str(c.get("user_agent", "")),
-                  "mpd_url": str(c.get("mpd_url", "")),
+                  "type": str(channel.get("type", "")),
+                  "id": str(channel.get("id", "")),
+                  "name": str(channel.get("name", "")),
+                  "group": str(channel.get("group", "")),
+                  "language": str(channel.get("language", "")),
+                  "logo": str(channel.get("logo", "")),
+                  "user_agent": str(channel.get("user_agent", "")),
+                  "mpd_url": str(channel.get("mpd_url", "")),
                   "license_url": "",
                   "headers": {},
-                  "expires_in": str(c.get("cookie_exp", ""))
+                  "expires_in": str(channel.get("cookie_exp", ""))
               })
 
-          with open("channels.json", "w", encoding="utf-8") as f:
-              json.dump(output, f, indent=4, ensure_ascii=False)
+          # Save JSON.
 
-          print(f"Generated {len(output)} channels")
+          with open("channels.json", "w", encoding="utf-8") as file:
+              json.dump(
+                  output,
+                  file,
+                  indent=4,
+                  ensure_ascii=False
+              )
+
+          print("--------------------------------")
+          print("CHANNEL JSON GENERATED")
+          print("--------------------------------")
+          print("Total channels:", len(output))
+          print("First channel:", output[0]["name"])
+          print("Last channel:", output[-1]["name"])
+          print("Output: channels.json")
           PY
 
-      - name: Validate JSON
-        run: python -m json.tool channels.json > /dev/null
+      - name: Validate generated JSON
+        run: |
+          python - <<'PY'
+          import json
+          import sys
+
+          with open("channels.json", encoding="utf-8") as f:
+              channels = json.load(f)
+
+          if not isinstance(channels, list) or not channels:
+              sys.exit("Invalid or empty channel JSON")
+
+          required = [
+              "type",
+              "id",
+              "name",
+              "group",
+              "language",
+              "logo",
+              "user_agent",
+              "mpd_url",
+              "license_url",
+              "headers",
+              "expires_in"
+          ]
+
+          for index, channel in enumerate(channels):
+              missing = [key for key in required if key not in channel]
+
+              if missing:
+                  sys.exit(
+                      f"Channel {index} missing fields: {missing}"
+                  )
+
+          print("JSON validation successful.")
+          print("Total channels:", len(channels))
+          PY
 
       - name: Publish JSON
         uses: peaceiris/actions-gh-pages@v4
